@@ -1,4 +1,5 @@
 import { WispAPICore } from "./index";
+import { dbg, redactToken, sanitizeUrl } from "../../debug.js";
 
 export type PowerRequest = "start" | "stop" | "restart" | "kill";
 export interface GetDetailsResponse {
@@ -96,7 +97,9 @@ export class ServersAPI {
    */
   async GetWebsocketDetails(): Promise<GetWebsocketDetailsResponse> {
     const response = await this.core.makeRequest("GET", "websocket");
-    return await response.json();
+    const details: GetWebsocketDetailsResponse = await response.json();
+    dbg("[api]", `GetWebsocketDetails: url=${sanitizeUrl(details.url)} token=${redactToken(details.token)}`);
+    return details;
   }
 
 

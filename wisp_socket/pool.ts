@@ -1,6 +1,5 @@
-import { WispWebSocket } from "./ws_adapter.js";
-
-const WISP_DEBUG = process.env.WISP_DEBUG === "true";
+import { WispWebSocket, WsDebugStats } from "./ws_adapter.js";
+import { WISP_DEBUG, WATCHDOG_INTERVAL, dbg, redactToken, sanitizeUrl, since, truncate } from "../debug.js";
 
 const REAUTH_INTERVAL = (() => {
     const parsed = process.env.WISP_REAUTH_INTERVAL ? parseInt(process.env.WISP_REAUTH_INTERVAL) : NaN
@@ -304,6 +303,9 @@ class PoolWorker {
     private reconnectAttempts = 0;
     private readonly maxReconnectAttempts = 3;
     private reauthTimer?: ReturnType<typeof setTimeout>;
+    private disconnectHandlerCalls = 0;
+    private lastHandleDisconnectAt?: number;
+    private tag: string;
 
     constructor(pool: WebsocketPool) {
         this.pool = pool
@@ -316,20 +318,40 @@ class PoolWorker {
         this.url = pool.url
 
         const logPrefix = `[Worker #${this.idx}]`
+        this.tag = logPrefix
         this.logger = {
-            log: (...args: any[]) => console.log(logPrefix, args),
-            error: (...args: any[]) => console.error(logPrefix, args),
+            log: (...args: any[]) => console.log(logPrefix, ...args),
+            error: (...args: any[]) => console.error(logPrefix, ...args),
             debug: (...args: any[]) => {
                 if (!WISP_DEBUG) return;
-                console.debug(logPrefix, args)
+                console.debug(new Date().toISOString(), logPrefix, ...args)
             }
         }
+
+        dbg(this.tag, `worker created, url=${sanitizeUrl(this.url)}`)
 
         this.start()
         this.processWork()
     }
 
+    /** Snapshot of worker + socket state for the pool's debug watchdog. */
+    public debugSnapshot(): Record<string, any> {
+        return {
+            idx: this.idx,
+            connected: this.connected,
+            busy: this.busy,
+            done: this.done,
+            reconnectAttempts: this.reconnectAttempts,
+            socket: this.socket?.debugStats,
+        }
+    }
+
     private createSocket() {
+        if (this.socket) {
+            // If the old socket isn't CLOSED we may be abandoning a live one
+            dbg(this.tag, "replacing existing socket", () => this.socket.debugStats)
+        }
+
         this.socket = new WispWebSocket(this.url, {
             origin: this.pool.origin
         })
@@ -348,8 +370,12 @@ class PoolWorker {
     connect() {
         const socket = this.socket
         const logger = this.logger
+        const connectStartedAt = Date.now()
 
-        socket.onAnyOutgoing(this.logger.log)
+        // Never log the raw auth token (it's a live JWT)
+        socket.onAnyOutgoing((event: string, ...args: any[]) => {
+            logger.log("outgoing:", event, event === "auth" ? redactToken(args[0]) : args)
+        })
 
         logger.log("Connecting to websocket...")
 
@@ -361,6 +387,7 @@ class PoolWorker {
 
             socket.on("connect", () => {
                 logger.log("Connected to WebSocket, authenticating")
+                dbg(this.tag, `connect event after ${Date.now() - connectStartedAt}ms, emitting auth`)
                 socket.emit("auth", this.token)
             })
 
@@ -376,12 +403,18 @@ class PoolWorker {
 
             socket.on("disconnect", (reason: string) => {
                 logger.log(`Disconnected from WebSocket: ${reason}`)
+                dbg(this.tag, `disconnect event: reason="${reason}"`
+                    + ` reconnectAttempts=${this.reconnectAttempts}`
+                    + ` connected=${this.connected} busy=${this.busy} done=${this.done}`
+                    + ` intentional=${this.intentionalDisconnect}`)
                 this.connected = false
                 this.handleDisconnect(reason)
             })
 
             socket.on("auth success", () => {
                 logger.log("Auth success")
+                dbg(this.tag, `auth success after ${Date.now() - connectStartedAt}ms,`
+                    + ` reconnectAttempts was ${this.reconnectAttempts}, scheduling reauth`)
                 this.reconnectAttempts = 0
                 this.connected = true
                 clearTimeout(timeout)
@@ -395,6 +428,7 @@ class PoolWorker {
 
     // Resets the re-auth clock. Runs on every successful auth.
     private scheduleReauth() {
+        dbg(this.tag, `reauth scheduled in ${REAUTH_INTERVAL}ms${this.reauthTimer ? " (replacing existing timer)" : ""}`)
         clearTimeout(this.reauthTimer)
         this.reauthTimer = setTimeout(() => this.reauth(), REAUTH_INTERVAL)
     }
@@ -402,11 +436,24 @@ class PoolWorker {
     // Re-auths the live socket with a fresh token. A failed re-auth is treated
     // as a dead connection and handed to the reconnect path.
     private async reauth() {
-        if (!this.connected || this.intentionalDisconnect || this.done) { return }
+        if (!this.connected || this.intentionalDisconnect || this.done) {
+            dbg(this.tag, `skipping reauth: connected=${this.connected}`
+                + ` intentional=${this.intentionalDisconnect} done=${this.done}`)
+            return
+        }
+
+        dbg(this.tag, "reauth timer fired")
 
         if (this.pool.refreshDetails) {
             try {
                 const details = await this.pool.refreshDetails()
+                if (details.url !== this.url) {
+                    // Reauth only re-emits auth on the existing socket — a
+                    // changed URL is NOT reconnected to until a full reconnect.
+                    dbg(this.tag, `reauth: refreshed url DIFFERS from current`
+                        + ` (current=${sanitizeUrl(this.url)} new=${sanitizeUrl(details.url)}) — socket stays on old url`)
+                }
+                dbg(this.tag, `reauth: refreshed details, token=${redactToken(details.token)}`)
                 this.url = details.url
                 this.token = details.token
             } catch (e) {
@@ -415,6 +462,7 @@ class PoolWorker {
             }
         }
 
+        const reauthStartedAt = Date.now()
         const socket = this.socket
         const ok = await new Promise<boolean>((resolve) => {
             const onSuccess = () => {
@@ -435,6 +483,7 @@ class PoolWorker {
             return this.handleDisconnect("reauth failure")
         }
 
+        dbg(this.tag, `reauth success after ${Date.now() - reauthStartedAt}ms`)
         this.scheduleReauth()
     }
 
@@ -442,13 +491,28 @@ class PoolWorker {
     // fetched token (the JWT is short-lived). After maxReconnectAttempts the
     // worker is marked dead so the pool stops handing it work.
     private async handleDisconnect(reason: string) {
+        // handleDisconnect can be invoked from multiple paths (the disconnect
+        // event, connect() failure, reauth failure) — the call counter and
+        // time-since-last-call expose double invocations.
+        this.disconnectHandlerCalls++
+        dbg(this.tag, `handleDisconnect #${this.disconnectHandlerCalls}: reason="${reason}"`
+            + ` lastCall=${since(this.lastHandleDisconnectAt)}`
+            + ` reconnectAttempts=${this.reconnectAttempts}`
+            + ` connected=${this.connected} busy=${this.busy} done=${this.done}`
+            + ` intentional=${this.intentionalDisconnect}`)
+        this.lastHandleDisconnectAt = Date.now()
+
         this.connected = false
         clearTimeout(this.reauthTimer)
 
-        if (this.intentionalDisconnect || this.done) { return }
+        if (this.intentionalDisconnect || this.done) {
+            dbg(this.tag, `handleDisconnect: no-op (intentional=${this.intentionalDisconnect} done=${this.done})`)
+            return
+        }
 
         if (this.reconnectAttempts >= this.maxReconnectAttempts) {
             this.logger.error(`Giving up after ${this.reconnectAttempts} reconnect attempts (${reason})`)
+            dbg(this.tag, "worker is now permanently dead", () => this.debugSnapshot())
             this.done = true
             this.pool.onWorkerDone()
             return
@@ -459,22 +523,29 @@ class PoolWorker {
         this.logger.log(`Reconnecting (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts}) in ${backoff}ms`)
         await new Promise((resolve) => setTimeout(resolve, backoff))
 
-        if (this.intentionalDisconnect || this.done) { return }
+        if (this.intentionalDisconnect || this.done) {
+            dbg(this.tag, `handleDisconnect: aborting reconnect after backoff (intentional=${this.intentionalDisconnect} done=${this.done})`)
+            return
+        }
 
         if (this.pool.refreshDetails) {
             try {
                 const details = await this.pool.refreshDetails()
+                dbg(this.tag, `reconnect: refreshed details, url=${sanitizeUrl(details.url)} token=${redactToken(details.token)}`)
                 this.url = details.url
                 this.token = details.token
             } catch (e) {
                 this.logger.error("Failed to refresh websocket details for reconnect", e)
+                dbg(this.tag, "reconnect: proceeding with STALE url/token after refresh failure")
             }
         }
 
+        dbg(this.tag, "reconnect: backoff finished, starting new connection")
         this.start()
     }
 
     disconnect() {
+        dbg(this.tag, "intentional disconnect requested")
         this.intentionalDisconnect = true
         this.connected = false
         clearTimeout(this.reauthTimer)
@@ -482,11 +553,13 @@ class PoolWorker {
         return new Promise<void>((resolve) => {
             const timeout = setTimeout(() => {
                 this.logger.error("Socket didn't disconnect in time")
+                dbg(this.tag, "disconnect resolved via 5s TIMEOUT (no disconnect event)")
                 this.done = true
                 resolve()
             }, 5000)
 
             this.socket.once("disconnect", () => {
+                dbg(this.tag, "disconnect resolved via clean disconnect event")
                 this.done = true
                 clearTimeout(timeout)
                 resolve()
@@ -506,14 +579,16 @@ class PoolWorker {
             const work = this.pool.getWork()
             if (work) {
                 this.busy = true
+                const workStartedAt = Date.now()
 
                 try {
                     this.logger.debug("Running my work")
                     await work(this)
-                    this.logger.debug("Done with my work, ready for more")
+                    this.logger.debug(`Done with my work after ${Date.now() - workStartedAt}ms, ready for more`)
                 } catch (e) {
                     this.logger.error("Failed to run work")
                     this.logger.error(e)
+                    dbg(this.tag, `work failed after ${Date.now() - workStartedAt}ms`)
                 } finally {
                     this.busy = false
                 }
@@ -521,6 +596,9 @@ class PoolWorker {
                 await new Promise(resolve => setTimeout(resolve, 100))
             }
         }
+
+        // Direct evidence this worker permanently stopped serving jobs
+        dbg(this.tag, "processWork loop exiting, done=true")
     }
 }
 
@@ -570,6 +648,8 @@ export interface WebsocketPool {
  * @internal
  */
 export class WebsocketPool {
+    private watchdog?: ReturnType<typeof setInterval>;
+
     constructor(url: string, token: string, origin: string, refreshDetails?: DetailsProvider) {
         const envMaxWorkers = process.env.WISP_MAX_WORKERS
         this.maxWorkers = envMaxWorkers ? parseInt(envMaxWorkers) : 5
@@ -584,25 +664,46 @@ export class WebsocketPool {
 
         const logPrefix = "[Pool]"
         this.logger = {
-            log: (...args: any[]) => console.log(logPrefix, args),
-            error: (...args: any[]) => console.error(logPrefix, args),
+            log: (...args: any[]) => console.log(logPrefix, ...args),
+            error: (...args: any[]) => console.error(logPrefix, ...args),
             debug: (...args: any[]) => {
                 if (!WISP_DEBUG) return;
-                console.debug(logPrefix, args);
+                console.debug(new Date().toISOString(), logPrefix, ...args);
             }
         }
 
         this.workers = []
         this.queue = []
 
+        dbg("[pool]", `creating pool: maxWorkers=${this.maxWorkers} acquireTimeout=${this.acquireTimeout}ms`
+            + ` url=${sanitizeUrl(url)} origin=${origin} refreshDetails=${!!refreshDetails}`)
+
         this.logger.log(`Creating a new Pool with ${this.maxWorkers} workers`)
         for (let i = 0; i < this.maxWorkers; i++) {
             this.workers.push(new PoolWorker(this));
         }
+
+        this.startWatchdog()
+    }
+
+    // Log-only liveness watchdog: periodically snapshots every worker so the
+    // logs directly answer "are all workers dead / is a socket half-dead".
+    private startWatchdog() {
+        if (!WISP_DEBUG) return;
+
+        this.watchdog = setInterval(() => {
+            const snapshots = this.workers.map((worker) => worker.debugSnapshot())
+            dbg("[pool]", `watchdog: queue=${this.queue.length} workers=${truncate(snapshots, 2000)}`)
+        }, WATCHDOG_INTERVAL)
+        this.watchdog.unref()
     }
 
     public getWork(): ((worker: PoolWorker) => Promise<any>) | undefined {
-        return this.queue.shift()?.task;
+        const item = this.queue.shift()
+        if (item) {
+            dbg("[pool]", `work picked up, ${this.queue.length} items still queued`)
+        }
+        return item?.task;
     }
 
     private allWorkersDone(): boolean {
@@ -612,9 +713,12 @@ export class WebsocketPool {
     // Called by a worker when it gives up permanently. If no workers remain,
     // queued work can never run, so reject it instead of letting it hang.
     public onWorkerDone() {
+        const dead = this.workers.filter((worker) => worker.done).length
+        dbg("[pool]", `worker died: ${dead}/${this.workers.length} workers dead`)
+
         if (!this.allWorkersDone()) { return }
 
-        this.logger.error("All workers are dead - draining queued work")
+        this.logger.error(`All workers are dead - draining ${this.queue.length} queued item(s)`)
         const error = new Error("WebsocketPool has no live workers")
         while (this.queue.length > 0) {
             this.queue.shift()?.reject(error)
@@ -623,6 +727,10 @@ export class WebsocketPool {
 
     async disconnect() {
         this.logger.log("Disconnecting all workers...")
+        if (this.watchdog) {
+            clearInterval(this.watchdog)
+            this.watchdog = undefined
+        }
         await Promise.all(this.workers.map((worker: PoolWorker) => worker.disconnect()))
         this.logger.log("All workers disconnected")
     }
@@ -630,9 +738,13 @@ export class WebsocketPool {
     async run(work: (worker: PoolWorker) => Promise<any>): Promise<any> {
         return new Promise((resolve, reject) => {
             if (this.allWorkersDone()) {
+                dbg("[pool]", "run() rejected immediately: all workers are dead")
                 reject(new Error("WebsocketPool has no live workers"))
                 return
             }
+
+            const alive = this.workers.filter((worker) => !worker.done).length
+            dbg("[pool]", `run() enqueueing work: queue=${this.queue.length} aliveWorkers=${alive}/${this.workers.length}`)
 
             let settled = false
 
@@ -663,6 +775,9 @@ export class WebsocketPool {
             const acquireTimer = setTimeout(() => {
                 const idx = this.queue.indexOf(item)
                 if (idx !== -1) { this.queue.splice(idx, 1) }
+                // Why did nothing pick this up? Snapshot every worker's flags.
+                dbg("[pool]", `acquire timeout after ${this.acquireTimeout}ms, workers:`, () =>
+                    this.workers.map((worker) => worker.debugSnapshot()))
                 item.reject(new Error(`Timed out waiting for an available worker after ${this.acquireTimeout}ms`))
             }, this.acquireTimeout)
 

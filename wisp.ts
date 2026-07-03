@@ -1,5 +1,6 @@
 import { WispAPI } from "./wisp_api/index.js";
 import { WispSocket } from "./wisp_socket/index.js";
+import { dbg, redactToken } from "./debug.js";
 
 export interface WispInterface {
   socket: WispSocket;
@@ -23,10 +24,15 @@ export class WispInterface {
       info: (msg: any) => {
         console.log(msg);
       },
-      error: (msg: string) => {
-        console.error(msg);
+      error: (...args: any[]) => {
+        console.error(...args);
+      },
+      debug: (...args: any[]) => {
+        dbg("[socket]", args.map(String).join(" "));
       }
     };
+
+    dbg("[socket]", `WispInterface created: domain=${domain} uuid=${uuid} token=${redactToken(token)} ghPAT=${!!ghPAT}`);
 
     this.api = new WispAPI(domain, uuid, token, this.logger);
     this.socket = new WispSocket(this.logger, this.api, ghPAT);

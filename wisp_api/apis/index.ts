@@ -1,3 +1,5 @@
+import { dbg } from "../../debug.js";
+
 export type RequestTypes = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export interface PaginationData {
@@ -76,6 +78,7 @@ export class WispAPICore {
 
     const request = async () => {
       let response: Response;
+      const startedAt = Date.now();
 
       console.log(`${method} -> ${url}`);
 
@@ -115,6 +118,8 @@ export class WispAPICore {
         default:
           throw new Error(`Invalid method: ${method}`);
       }
+
+      dbg("[api]", `${method} ${url} -> ${response.status} after ${Date.now() - startedAt}ms`);
 
       if (!response.ok) {
         const status = response.status;

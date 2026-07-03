@@ -1,4 +1,5 @@
 import stripAnsi from 'strip-ansi';
+import { dbg, truncate, redactToken, sanitizeUrl } from "../debug.js"
 import { WebsocketPool } from "./pool.js"
 import { FsResult, FsError, FsProgress, SocketWorker } from "./pool.js"
 import { GitSocket } from "./git.js"
@@ -32,6 +33,7 @@ export interface WispSocket {
     token: string | undefined;
     ghToken: string | undefined;
     consoleCallbacks: ((message: string) => void)[];
+    consoleListenerGeneration: number;
     detailsPreprocessor: WebsocketDetailsPreprocessor | undefined;
     Git: GitSocket;
     Filesystem: FilesystemSocket;
@@ -49,6 +51,7 @@ export class WispSocket {
         this.api = api
         this.ghToken = ghToken
         this.consoleCallbacks = []
+        this.consoleListenerGeneration = 0
 
         this.Git = new GitSocket(this)
         this.Filesystem = new FilesystemSocket(this)
@@ -89,6 +92,8 @@ export class WispSocket {
             throw new Error("Attempted to create a pool without a URL or token")
         }
 
+        dbg("[socket]", `createPool: origin=https://${this.api.domain}${this.pool ? " (REPLACING existing pool)" : ""}`)
+
         // Provider used by the pool to refresh the (short-lived) token when a
         // worker needs to reconnect.
         const refreshDetails = async () => {
@@ -110,18 +115,23 @@ export class WispSocket {
      * @internal
      */
     async setDetails() {
+        const startedAt = Date.now()
+
         try {
             const websocketInfo: WebsocketInfo = await this.api.Servers.GetWebsocketDetails()
             if (this.detailsPreprocessor) {
+                const urlBefore = websocketInfo.url
                 this.detailsPreprocessor(websocketInfo);
+                dbg("[socket]", `setDetails: preprocessor ran, url changed=${websocketInfo.url !== urlBefore}`)
             }
 
             this.url = websocketInfo.url
             this.token = websocketInfo.token
 
-            this.logger.info(`Got Websocket Details. ${this.url} - ${this.token}`)
+            dbg("[socket]", `setDetails: done after ${Date.now() - startedAt}ms`)
+            this.logger.info(`Got Websocket Details. ${sanitizeUrl(this.url)} - ${redactToken(this.token)}`)
         } catch(e) {
-            this.logger.error(`Failed to get websocket details: ${e}`)
+            this.logger.error(`Failed to get websocket details after ${Date.now() - startedAt}ms: ${e}`)
             throw(e)
         }
     }
@@ -146,6 +156,7 @@ export class WispSocket {
      */
     async verifyPool() {
         if (!this.pool) {
+            dbg("[socket]", "verifyPool: no pool yet, fetching details and creating one")
             await this.setDetails()
             this.createPool()
         }
@@ -211,7 +222,9 @@ export class WispSocket {
             const socket = worker.socket
             const logger = worker.logger
             const req = this.generateReqId()
+            const startedAt = Date.now()
             logger.log(`Running fsRequest: ${op}`, params)
+            dbg("[socket]", `fsRequest issued: op=${op} req=${req} timeout=${timeout}ms`)
 
             return new Promise<T>((resolve, reject) => {
                 const progress: string[] = []
@@ -238,7 +251,7 @@ export class WispSocket {
 
                 const timeoutObj = setTimeout(() => {
                     cleanup()
-                    logger.error(`fsRequest timed out: ${op} (${req})`)
+                    logger.error(`fsRequest timed out: ${op} (${req}) after ${Date.now() - startedAt}ms, ${progress.length} progress line(s) received`)
                     reject(new Error(`fsRequest timed out: ${op}`))
                 }, timeout)
 
@@ -254,6 +267,7 @@ export class WispSocket {
                     const p = parse<FsResult<T>>(raw)
                     if (!p || p.req !== req) return
                     cleanup()
+                    dbg("[socket]", `fsRequest resolved: op=${op} req=${req} after ${Date.now() - startedAt}ms, ${progress.length} progress line(s)`)
                     resolve(p.data as T)
                 }
 
@@ -280,10 +294,15 @@ export class WispSocket {
      * @internal
      */
     setupConsoleListener() {
+        const gen = ++this.consoleListenerGeneration
+        dbg("[socket]", `setupConsoleListener gen #${gen}: starting (${this.consoleCallbacks.length} callback(s))`)
+
         this.verifyPool().then(() => {
             this.pool.run((worker) => {
                 const logger = worker.logger
+                let linesSeen = 0
                 logger.log("Running setupConsoleListener")
+                dbg("[socket]", `setupConsoleListener gen #${gen}: acquired worker`, () => worker.debugSnapshot())
 
                 return new Promise<void>((resolve) => {
                     const cleanup = () => {
@@ -292,7 +311,14 @@ export class WispSocket {
                     }
 
                     const handleLine = (line: string) => {
+                        linesSeen++
+                        dbg("[socket]", `gen #${gen} console line #${linesSeen}: ${truncate(line, 120)}`)
+
                         if (this.consoleCallbacks.length == 0) {
+                            // NOTE: this branch only runs when a line arrives, so
+                            // a callback-less listener holds its worker busy
+                            // until the next console line shows up.
+                            dbg("[socket]", `gen #${gen}: no callbacks left, releasing console listener worker`)
                             cleanup()
                             return resolve()
                         }
@@ -307,9 +333,12 @@ export class WispSocket {
                     }
 
                     const handleDisconnect = () => {
+                        const willRearm = this.consoleCallbacks.length > 0
+                        dbg("[socket]", `gen #${gen}: console worker disconnected after ${linesSeen} line(s),`
+                            + ` ${this.consoleCallbacks.length} callback(s), re-arming=${willRearm}`)
                         cleanup()
                         resolve()
-                        if (this.consoleCallbacks.length > 0) {
+                        if (willRearm) {
                             this.setupConsoleListener()
                         }
                     }
@@ -317,7 +346,14 @@ export class WispSocket {
                     worker.socket.on("console output", handleLine)
                     worker.socket.once("disconnect", handleDisconnect)
                 })
+            }).catch((e) => {
+                // Without this catch the rejection (all workers dead, or the
+                // acquire timeout) is unhandled and console streaming silently
+                // stops forever.
+                this.logger.error(`setupConsoleListener gen #${gen}: could not acquire a worker — console output has STOPPED`, e)
             })
+        }).catch((e) => {
+            this.logger.error(`setupConsoleListener gen #${gen}: verifyPool failed — console listener is DEAD`, e)
         })
     }
 
@@ -330,7 +366,10 @@ export class WispSocket {
      * @public
      */
     addConsoleListener(callback: (message: string) => void) {
-        if (this.consoleCallbacks.length == 0) {
+        const needsSetup = this.consoleCallbacks.length == 0
+        dbg("[socket]", `addConsoleListener: ${this.consoleCallbacks.length} -> ${this.consoleCallbacks.length + 1} callback(s), triggering setup=${needsSetup}`)
+
+        if (needsSetup) {
             this.setupConsoleListener()
         }
 
@@ -347,9 +386,13 @@ export class WispSocket {
      */
     removeConsoleListener(callback: (message: string) => void) {
         const index = this.consoleCallbacks.indexOf(callback)
-        if (index == -1) { return }
+        if (index == -1) {
+            dbg("[socket]", "removeConsoleListener: callback not found")
+            return
+        }
 
         this.consoleCallbacks.splice(index, 1)
+        dbg("[socket]", `removeConsoleListener: ${this.consoleCallbacks.length} callback(s) remain`)
     }
 
 
@@ -393,6 +436,7 @@ export class WispSocket {
         return await this.pool.run((worker) => {
             const socket = worker.socket
             const logger = worker.logger
+            const startedAt = Date.now()
             logger.log("Running sendCommandNonce: ", nonce, command)
 
             return new Promise<string>((resolve: Function, reject: Function) => {
@@ -416,6 +460,7 @@ export class WispSocket {
                             socket.off("console output", callback)
                             clearTimeout(timeoutObj)
 
+                            dbg("[socket]", `sendCommandNonce resolved: nonce=${nonce} after ${Date.now() - startedAt}ms, output=${output.length} chars`)
                             resolve(output)
                         } else {
                             output += message
