@@ -53,11 +53,14 @@ export class GitSocket {
      *
      * @param dir The full directory path to pull
      * @param timeout In milliseconds, how long to wait before timing out
+     * @param resetHard When true, forces the pull by discarding local changes first
      *
      * @public
      */
-    async pull(dir: string, timeout: number = 10000): Promise<GitPullResult> {
-        return await this.withAuthRetry<GitPullResult>("git-pull", { directory: dir }, timeout)
+    async pull(dir: string, timeout: number = 10000, resetHard: boolean = false): Promise<GitPullResult> {
+        const params: Record<string, any> = { directory: dir }
+        if (resetHard) { params.reset_hard = true }
+        return await this.withAuthRetry<GitPullResult>("git-pull", params, timeout)
     }
 
     /**
