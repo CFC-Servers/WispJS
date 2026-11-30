@@ -304,6 +304,8 @@ class PoolWorker {
     private reconnectAttempts = 0;
     private readonly maxReconnectAttempts = 3;
     private reauthTimer?: ReturnType<typeof setTimeout>;
+    private reauthInFlight = false;
+    private socketGeneration = 0;
 
     constructor(pool: WebsocketPool) {
         this.pool = pool
@@ -330,6 +332,7 @@ class PoolWorker {
     }
 
     private createSocket() {
+        this.socketGeneration++
         this.socket = new WispWebSocket(this.url, {
             origin: this.pool.origin
         })
@@ -348,6 +351,8 @@ class PoolWorker {
     connect() {
         const socket = this.socket
         const logger = this.logger
+        const generation = this.socketGeneration
+        const isCurrentSocket = () => generation === this.socketGeneration
 
         socket.onAnyOutgoing(this.logger.log)
 
@@ -376,8 +381,18 @@ class PoolWorker {
 
             socket.on("disconnect", (reason: string) => {
                 logger.log(`Disconnected from WebSocket: ${reason}`)
+                if (!isCurrentSocket()) return
+
                 this.connected = false
                 this.handleDisconnect(reason)
+            })
+
+            // the daemon keeps the socket open after expiry but stops sending console output
+            socket.on("token expiring", () => this.reauth())
+            socket.on("token expired", () => this.reauth())
+            socket.on("jwt error", (message: string) => {
+                logger.error(`JWT error: ${message}`)
+                this.reauth()
             })
 
             socket.on("auth success", () => {
@@ -402,8 +417,18 @@ class PoolWorker {
     // Re-auths the live socket with a fresh token. A failed re-auth is treated
     // as a dead connection and handed to the reconnect path.
     private async reauth() {
-        if (!this.connected || this.intentionalDisconnect || this.done) { return }
+        if (!this.connected || this.intentionalDisconnect || this.done || this.reauthInFlight) { return }
 
+        this.reauthInFlight = true
+
+        try {
+            await this.refreshAndReauth()
+        } finally {
+            this.reauthInFlight = false
+        }
+    }
+
+    private async refreshAndReauth() {
         if (this.pool.refreshDetails) {
             try {
                 const details = await this.pool.refreshDetails()
@@ -447,6 +472,8 @@ class PoolWorker {
 
         if (this.intentionalDisconnect || this.done) { return }
 
+        this.retireSocket()
+
         if (this.reconnectAttempts >= this.maxReconnectAttempts) {
             this.logger.error(`Giving up after ${this.reconnectAttempts} reconnect attempts (${reason})`)
             this.done = true
@@ -472,6 +499,12 @@ class PoolWorker {
         }
 
         this.start()
+    }
+
+    // lets jobs bound to the old socket see "disconnect" and move to the replacement
+    private retireSocket() {
+        this.socketGeneration++
+        this.socket.terminate()
     }
 
     disconnect() {

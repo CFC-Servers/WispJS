@@ -155,4 +155,12 @@ export class WispWebSocket {
         this.ws?.close();
         return this;
     }
+
+    /**
+     * Destroys the underlying socket immediately, without a close handshake.
+     */
+    terminate(): this {
+        this.ws?.terminate();
+        return this;
+    }
 }
