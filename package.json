@@ -7,6 +7,7 @@
   "types": "dist/wisp.d.ts",
   "scripts": {
     "build": "tsc",
+    "prepare": "npm run build",
     "build-docs": "typedoc wisp.ts wisp_api/index.ts wisp_socket/index.ts wisp_socket/git.ts wisp_socket/filesystem.ts wisp_api/apis/*"
   },
   "repository": {
