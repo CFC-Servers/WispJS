@@ -7,15 +7,24 @@ on:
         description: "Version tag for the package"
         required: true
 
+permissions:
+  contents: read
+  id-token: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    environment: npm-publish
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: 24
+
+      - name: Update npm
+        run: |
+          npm install -g npm@latest
 
       - name: Update package version
         run: |
@@ -43,9 +52,9 @@ jobs:
           rm -rf wisp_api wisp_socket .github
 
       - name: Publish
-        uses: JS-DevTools/npm-publish@v3
-        with:
-          token: ${{ secrets.NPM_PUBLISH_TOKEN }}
+        run: npm publish
+        env:
+          npm_config_ignore_scripts: true
 
       - name: Configure Git User
         run: |
